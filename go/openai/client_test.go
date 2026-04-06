@@ -3,6 +3,7 @@ package openai_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -155,5 +156,75 @@ func TestClientGetResponse(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, "gpt-3.5-turbo", capturedReq.Model)
+	})
+}
+
+func TestClientGetStreamingResponse(t *testing.T) {
+	t.Run("streams updates and returns final response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			flusher := w.(http.Flusher)
+
+			chunks := []string{
+				`{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"delta":{"role":"assistant","content":""},"index":0}]}`,
+				`{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"delta":{"content":"Hello"},"index":0}]}`,
+				`{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"delta":{"content":" world"},"index":0}]}`,
+				`{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`,
+			}
+			for _, chunk := range chunks {
+				fmt.Fprintf(w, "data: %s\n\n", chunk)
+				flusher.Flush()
+			}
+			fmt.Fprintf(w, "data: [DONE]\n\n")
+			flusher.Flush()
+		}))
+		defer server.Close()
+
+		client := openai.NewClient("test-key", "gpt-4o",
+			openai.WithBaseURL(server.URL+"/v1"),
+		)
+
+		stream, err := client.GetStreamingResponse(context.Background(),
+			[]af.Message{af.NewUserMessage("hi")},
+		)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		var texts []string
+		for stream.Next() {
+			u := stream.Update()
+			for _, c := range u.Contents {
+				if c.Text != "" {
+					texts = append(texts, c.Text)
+				}
+			}
+		}
+		require.NoError(t, stream.Err())
+
+		assert.Equal(t, []string{"Hello", " world"}, texts)
+
+		final := stream.Response()
+		require.Len(t, final.Messages, 1)
+		assert.Equal(t, "Hello world", final.Messages[0].Text())
+		assert.Equal(t, "chatcmpl-1", final.ResponseID)
+	})
+
+	t.Run("streaming returns error on API failure", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"error":{"message":"server error"}}`))
+		}))
+		defer server.Close()
+
+		client := openai.NewClient("test-key", "gpt-4o",
+			openai.WithBaseURL(server.URL+"/v1"),
+		)
+
+		_, err := client.GetStreamingResponse(context.Background(),
+			[]af.Message{af.NewUserMessage("hi")},
+		)
+		assert.Error(t, err)
 	})
 }

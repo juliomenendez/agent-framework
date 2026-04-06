@@ -15,6 +15,12 @@ type Agent interface {
 	Run(ctx context.Context, messages []Message, opts ...RunOption) (*AgentResponse, error)
 }
 
+// StreamingAgent extends Agent with streaming support.
+type StreamingAgent interface {
+	Agent
+	RunStreaming(ctx context.Context, messages []Message, opts ...RunOption) (*Stream[AgentResponseUpdate, AgentResponse], error)
+}
+
 // BaseAgent is the standard Agent implementation backed by a ChatClient.
 type BaseAgent struct {
 	id                 string
@@ -77,6 +83,87 @@ func (a *BaseAgent) Run(ctx context.Context, messages []Message, opts ...RunOpti
 	}
 
 	return ac.Response, nil
+}
+
+func (a *BaseAgent) RunStreaming(ctx context.Context, messages []Message, opts ...RunOption) (*Stream[AgentResponseUpdate, AgentResponse], error) {
+	if len(messages) == 0 {
+		return nil, ErrEmptyMessages
+	}
+
+	sc, ok := a.client.(StreamingChatClient)
+	if !ok {
+		return nil, ErrStreamingNotSupported
+	}
+
+	runOpts := NewRunOptions(opts...)
+
+	var fullMessages []Message
+	for _, instr := range a.instructions {
+		fullMessages = append(fullMessages, NewSystemMessage(instr))
+	}
+	fullMessages = append(fullMessages, messages...)
+
+	chatOpts := make([]ChatOption, 0, len(a.defaultChatOpts)+1)
+	chatOpts = append(chatOpts, a.defaultChatOpts...)
+	chatOpts = append(chatOpts, func(o *ChatOptions) {
+		merged := runOpts.ChatOptions
+		if merged.Temperature != nil {
+			o.Temperature = merged.Temperature
+		}
+		if merged.MaxTokens != nil {
+			o.MaxTokens = merged.MaxTokens
+		}
+		if merged.Model != "" {
+			o.Model = merged.Model
+		}
+		if merged.Metadata != nil {
+			if o.Metadata == nil {
+				o.Metadata = make(map[string]any)
+			}
+			maps.Copy(o.Metadata, merged.Metadata)
+		}
+	})
+
+	resolvedOpts := NewChatOptions(chatOpts...)
+
+	var finalOpts []ChatOption
+	if resolvedOpts.Temperature != nil {
+		t := *resolvedOpts.Temperature
+		finalOpts = append(finalOpts, WithTemperature(t))
+	}
+	if resolvedOpts.MaxTokens != nil {
+		n := *resolvedOpts.MaxTokens
+		finalOpts = append(finalOpts, WithMaxTokens(n))
+	}
+	if resolvedOpts.Model != "" {
+		finalOpts = append(finalOpts, WithModel(resolvedOpts.Model))
+	}
+
+	innerStream, err := sc.GetStreamingResponse(ctx, fullMessages, finalOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	agentID := a.id
+	return NewStream(func(push func(AgentResponseUpdate), done func(AgentResponse)) error {
+		defer innerStream.Close()
+		for innerStream.Next() {
+			u := innerStream.Update()
+			push(AgentResponseUpdate{
+				ChatResponseUpdate: u,
+				AgentID:            agentID,
+			})
+		}
+		if err := innerStream.Err(); err != nil {
+			return err
+		}
+		final := innerStream.Response()
+		done(AgentResponse{
+			ChatResponse: final,
+			AgentID:      agentID,
+		})
+		return nil
+	}), nil
 }
 
 func (a *BaseAgent) runCore(ctx context.Context, ac *AgentContext) (*AgentResponse, error) {

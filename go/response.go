@@ -19,3 +19,16 @@ type AgentResponse struct {
 	ChatResponse
 	AgentID string
 }
+
+// ChatResponseUpdate is a single incremental update during streaming.
+type ChatResponseUpdate struct {
+	Role     Role
+	Contents []Content
+	Usage    *UsageDetails
+}
+
+// AgentResponseUpdate is a single incremental update during agent streaming.
+type AgentResponseUpdate struct {
+	ChatResponseUpdate
+	AgentID string
+}
