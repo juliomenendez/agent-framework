@@ -15,6 +15,12 @@ type Agent interface {
 	Run(ctx context.Context, messages []Message, opts ...RunOption) (*AgentResponse, error)
 }
 
+// StreamingAgent extends Agent with streaming support.
+type StreamingAgent interface {
+	Agent
+	RunStreaming(ctx context.Context, messages []Message, opts ...RunOption) (*Stream[AgentResponseUpdate, AgentResponse], error)
+}
+
 // BaseAgent is the standard Agent implementation backed by a ChatClient.
 type BaseAgent struct {
 	id                 string
