@@ -10,6 +10,101 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// mockStreamingChatClient implements both ChatClient and StreamingChatClient.
+type mockStreamingChatClient struct {
+	mockChatClient
+	streamUpdates []af.ChatResponseUpdate
+	streamFinal   af.ChatResponse
+	streamErr     error
+}
+
+func (m *mockStreamingChatClient) GetStreamingResponse(_ context.Context, messages []af.Message, opts ...af.ChatOption) (*af.Stream[af.ChatResponseUpdate, af.ChatResponse], error) {
+	m.captured.messages = messages
+	m.captured.opts = af.NewChatOptions(opts...)
+	if m.streamErr != nil {
+		return nil, m.streamErr
+	}
+	return af.NewStream(func(push func(af.ChatResponseUpdate), done func(af.ChatResponse)) error {
+		for _, u := range m.streamUpdates {
+			push(u)
+		}
+		done(m.streamFinal)
+		return nil
+	}), nil
+}
+
+func TestBaseAgentRunStreaming(t *testing.T) {
+	t.Run("streams updates from streaming client", func(t *testing.T) {
+		mock := &mockStreamingChatClient{
+			streamUpdates: []af.ChatResponseUpdate{
+				{Role: af.RoleAssistant, Contents: []af.Content{{Type: af.ContentTypeText, Text: "hello "}}},
+				{Role: af.RoleAssistant, Contents: []af.Content{{Type: af.ContentTypeText, Text: "world"}}},
+			},
+			streamFinal: af.ChatResponse{
+				Messages:   []af.Message{af.NewTextMessage(af.RoleAssistant, "hello world")},
+				ResponseID: "resp-1",
+				Usage:      &af.UsageDetails{InputTokens: 5, OutputTokens: 2, TotalTokens: 7},
+			},
+		}
+		agent := af.NewAgent(mock, af.WithName("StreamBot"))
+
+		stream, err := agent.RunStreaming(context.Background(), []af.Message{af.NewUserMessage("hi")})
+		require.NoError(t, err)
+		defer stream.Close()
+
+		var updates []af.AgentResponseUpdate
+		for stream.Next() {
+			updates = append(updates, stream.Update())
+		}
+		require.NoError(t, stream.Err())
+
+		assert.Len(t, updates, 2)
+		assert.Equal(t, "hello ", updates[0].Contents[0].Text)
+		assert.Equal(t, "world", updates[1].Contents[0].Text)
+		assert.Equal(t, agent.ID(), updates[0].AgentID)
+
+		final := stream.Response()
+		assert.Equal(t, "hello world", final.Messages[0].Text())
+		assert.Equal(t, agent.ID(), final.AgentID)
+		assert.Equal(t, 7, final.Usage.TotalTokens)
+	})
+
+	t.Run("returns error when client does not support streaming", func(t *testing.T) {
+		mock := &mockChatClient{}
+		agent := af.NewAgent(mock)
+		_, err := agent.RunStreaming(context.Background(), []af.Message{af.NewUserMessage("hi")})
+		assert.ErrorIs(t, err, af.ErrStreamingNotSupported)
+	})
+
+	t.Run("returns error for empty messages", func(t *testing.T) {
+		mock := &mockStreamingChatClient{}
+		agent := af.NewAgent(mock)
+		_, err := agent.RunStreaming(context.Background(), nil)
+		assert.ErrorIs(t, err, af.ErrEmptyMessages)
+	})
+
+	t.Run("prepends system instructions in streaming", func(t *testing.T) {
+		mock := &mockStreamingChatClient{
+			streamFinal: af.ChatResponse{
+				Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "ok")},
+			},
+		}
+		agent := af.NewAgent(mock, af.WithInstructions("Be helpful."))
+
+		stream, err := agent.RunStreaming(context.Background(), []af.Message{af.NewUserMessage("hi")})
+		require.NoError(t, err)
+		defer stream.Close()
+		for stream.Next() {
+		}
+		require.NoError(t, stream.Err())
+
+		msgs := mock.captured.messages
+		require.Len(t, msgs, 2)
+		assert.Equal(t, af.RoleSystem, msgs[0].Role)
+		assert.Equal(t, "Be helpful.", msgs[0].Text())
+	})
+}
+
 // mockChatClient is a test double for ChatClient.
 type mockChatClient struct {
 	response *af.ChatResponse
