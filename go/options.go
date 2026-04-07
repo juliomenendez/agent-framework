@@ -6,6 +6,7 @@ type ChatOptions struct {
 	MaxTokens   *int
 	Model       string
 	Metadata    map[string]any
+	Tools       []FunctionTool
 }
 
 // ChatOption is a functional option for ChatOptions.
@@ -38,6 +39,13 @@ func WithMaxTokens(n int) ChatOption {
 func WithModel(m string) ChatOption {
 	return func(o *ChatOptions) {
 		o.Model = m
+	}
+}
+
+// WithToolDefs adds tool definitions to the ChatOptions.
+func WithToolDefs(tools ...FunctionTool) ChatOption {
+	return func(o *ChatOptions) {
+		o.Tools = append(o.Tools, tools...)
 	}
 }
 

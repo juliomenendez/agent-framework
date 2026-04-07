@@ -12,4 +12,7 @@ var (
 	// ErrStreamingNotSupported is returned when RunStreaming is called but the
 	// underlying ChatClient does not implement StreamingChatClient.
 	ErrStreamingNotSupported = errors.New("agentframework: streaming not supported by chat client")
+
+	// ErrMaxToolRounds is returned when the tool invocation loop exceeds the maximum number of rounds.
+	ErrMaxToolRounds = errors.New("agentframework: maximum tool invocation rounds exceeded")
 )

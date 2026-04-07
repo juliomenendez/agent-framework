@@ -3,6 +3,7 @@ package agentframework_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	af "github.com/microsoft/agent-framework/go"
@@ -256,5 +257,160 @@ func TestBaseAgentRun(t *testing.T) {
 		_, err := agent.Run(context.Background(), []af.Message{})
 
 		assert.ErrorIs(t, err, af.ErrEmptyMessages)
+	})
+}
+
+type dynamicChatClient struct {
+	fn func(ctx context.Context, messages []af.Message, opts ...af.ChatOption) (*af.ChatResponse, error)
+}
+
+func (d *dynamicChatClient) GetResponse(ctx context.Context, messages []af.Message, opts ...af.ChatOption) (*af.ChatResponse, error) {
+	return d.fn(ctx, messages, opts...)
+}
+
+func TestToolLoop(t *testing.T) {
+	t.Run("agent invokes tool and sends result back to LLM", func(t *testing.T) {
+		callCount := 0
+
+		type callCapture struct {
+			messages []af.Message
+		}
+		var calls []callCapture
+
+		dynamicMock := &dynamicChatClient{
+			fn: func(ctx context.Context, messages []af.Message, opts ...af.ChatOption) (*af.ChatResponse, error) {
+				calls = append(calls, callCapture{messages: messages})
+				callCount++
+				if callCount == 1 {
+					return &af.ChatResponse{
+						Messages: []af.Message{
+							{
+								Role: af.RoleAssistant,
+								Contents: []af.Content{
+									{
+										Type:      af.ContentTypeFunctionCall,
+										Name:      "get_weather",
+										CallID:    "call-1",
+										Arguments: map[string]any{"location": "Seattle"},
+									},
+								},
+							},
+						},
+					}, nil
+				}
+				return &af.ChatResponse{
+					Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "It's 72°F in Seattle")},
+				}, nil
+			},
+		}
+
+		weatherTool := &af.FunctionTool{
+			Name:        "get_weather",
+			Description: "Get weather",
+			InputSchema: map[string]any{"type": "object"},
+			Invoke: func(ctx context.Context, args map[string]any) (string, error) {
+				return "72°F in " + args["location"].(string), nil
+			},
+		}
+
+		agent := af.NewAgent(dynamicMock, af.WithTools(weatherTool))
+
+		resp, err := agent.Run(context.Background(), []af.Message{af.NewUserMessage("weather in Seattle?")})
+		require.NoError(t, err)
+		assert.Equal(t, "It's 72°F in Seattle", resp.Messages[0].Text())
+		assert.Equal(t, 2, callCount, "LLM should be called twice")
+
+		secondCallMsgs := calls[1].messages
+		var foundToolResult bool
+		for _, msg := range secondCallMsgs {
+			if msg.Role == af.RoleTool {
+				for _, c := range msg.Contents {
+					if c.Type == af.ContentTypeFunctionResult {
+						foundToolResult = true
+						assert.Equal(t, "72°F in Seattle", c.Result)
+						assert.Equal(t, "call-1", c.CallID)
+					}
+				}
+			}
+		}
+		assert.True(t, foundToolResult, "expected tool result in second LLM call")
+	})
+
+	t.Run("max tool rounds exceeded returns error", func(t *testing.T) {
+		dynamicMock := &dynamicChatClient{
+			fn: func(ctx context.Context, messages []af.Message, opts ...af.ChatOption) (*af.ChatResponse, error) {
+				return &af.ChatResponse{
+					Messages: []af.Message{
+						{
+							Role: af.RoleAssistant,
+							Contents: []af.Content{
+								{
+									Type:      af.ContentTypeFunctionCall,
+									Name:      "loop_tool",
+									CallID:    "call-loop",
+									Arguments: map[string]any{},
+								},
+							},
+						},
+					},
+				}, nil
+			},
+		}
+
+		loopTool := &af.FunctionTool{
+			Name:   "loop_tool",
+			Invoke: func(ctx context.Context, args map[string]any) (string, error) { return "again", nil },
+		}
+
+		agent := af.NewAgent(dynamicMock,
+			af.WithTools(loopTool),
+			af.WithMaxToolRounds(3),
+		)
+
+		_, err := agent.Run(context.Background(), []af.Message{af.NewUserMessage("go")})
+		assert.ErrorIs(t, err, af.ErrMaxToolRounds)
+	})
+
+	t.Run("tool invocation error sent as error content to LLM", func(t *testing.T) {
+		callCount := 0
+		dynamicMock := &dynamicChatClient{
+			fn: func(ctx context.Context, messages []af.Message, opts ...af.ChatOption) (*af.ChatResponse, error) {
+				callCount++
+				if callCount == 1 {
+					return &af.ChatResponse{
+						Messages: []af.Message{
+							{
+								Role: af.RoleAssistant,
+								Contents: []af.Content{
+									{
+										Type:      af.ContentTypeFunctionCall,
+										Name:      "failing_tool",
+										CallID:    "call-fail",
+										Arguments: map[string]any{},
+									},
+								},
+							},
+						},
+					}, nil
+				}
+				return &af.ChatResponse{
+					Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "handled error")},
+				}, nil
+			},
+		}
+
+		failTool := &af.FunctionTool{
+			Name: "failing_tool",
+			Invoke: func(ctx context.Context, args map[string]any) (string, error) {
+				return "", fmt.Errorf("tool failed")
+			},
+		}
+
+		agent := af.NewAgent(dynamicMock, af.WithTools(failTool))
+
+		resp, err := agent.Run(context.Background(), []af.Message{af.NewUserMessage("go")})
+		require.NoError(t, err)
+		assert.Equal(t, "handled error", resp.Messages[0].Text())
+		assert.Equal(t, 2, callCount)
 	})
 }
