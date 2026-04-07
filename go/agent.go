@@ -37,6 +37,7 @@ type BaseAgent struct {
 	maxToolRounds      int
 	historyProvider    HistoryProvider
 	contextProviders   []ContextProvider
+	compactionStrategy CompactionStrategy
 }
 
 // AgentOption configures a BaseAgent.
@@ -246,6 +247,14 @@ func (a *BaseAgent) runCore(ctx context.Context, ac *AgentContext) (*AgentRespon
 		}
 	}
 	fullMessages = append(fullMessages, ac.Messages...)
+
+	if a.compactionStrategy != nil {
+		compacted, _, err := a.compactionStrategy.Compact(ctx, fullMessages)
+		if err != nil {
+			return nil, err
+		}
+		fullMessages = compacted
+	}
 
 	chatOpts := make([]ChatOption, 0, len(a.defaultChatOpts)+1)
 	chatOpts = append(chatOpts, a.defaultChatOpts...)
@@ -481,5 +490,12 @@ func WithHistoryProvider(hp HistoryProvider) AgentOption {
 func WithContextProviders(providers ...ContextProvider) AgentOption {
 	return func(a *BaseAgent) {
 		a.contextProviders = append(a.contextProviders, providers...)
+	}
+}
+
+// WithCompactionStrategy sets the CompactionStrategy used to reduce messages before each LLM call.
+func WithCompactionStrategy(cs CompactionStrategy) AgentOption {
+	return func(a *BaseAgent) {
+		a.compactionStrategy = cs
 	}
 }
