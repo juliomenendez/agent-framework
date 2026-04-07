@@ -159,6 +159,85 @@ func TestClientGetResponse(t *testing.T) {
 	})
 }
 
+func TestClientGetResponseWithTools(t *testing.T) {
+	t.Run("sends tools to OpenAI and receives tool call response", func(t *testing.T) {
+		var capturedReq gogpt.ChatCompletionRequest
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &capturedReq)
+
+			resp := gogpt.ChatCompletionResponse{
+				ID: "chatcmpl-tools",
+				Choices: []gogpt.ChatCompletionChoice{
+					{
+						Message: gogpt.ChatCompletionMessage{
+							Role: "assistant",
+							ToolCalls: []gogpt.ToolCall{
+								{
+									ID:   "call-1",
+									Type: gogpt.ToolTypeFunction,
+									Function: gogpt.FunctionCall{
+										Name:      "get_weather",
+										Arguments: `{"location":"Seattle"}`,
+									},
+								},
+							},
+						},
+						FinishReason: gogpt.FinishReasonToolCalls,
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(resp)
+		}))
+		defer server.Close()
+
+		client := openai.NewClient("test-key", "gpt-4o",
+			openai.WithBaseURL(server.URL+"/v1"),
+		)
+
+		tools := []af.FunctionTool{
+			{
+				Name:        "get_weather",
+				Description: "Get current weather",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"location": map[string]any{"type": "string"},
+					},
+					"required": []string{"location"},
+				},
+			},
+		}
+
+		resp, err := client.GetResponse(context.Background(),
+			[]af.Message{af.NewUserMessage("weather?")},
+			af.WithToolDefs(tools...),
+		)
+		require.NoError(t, err)
+
+		require.Len(t, capturedReq.Tools, 1)
+		assert.Equal(t, "get_weather", capturedReq.Tools[0].Function.Name)
+		assert.Equal(t, "Get current weather", capturedReq.Tools[0].Function.Description)
+
+		require.Len(t, resp.Messages, 1)
+		msg := resp.Messages[0]
+		assert.Equal(t, af.RoleAssistant, msg.Role)
+
+		var foundToolCall bool
+		for _, c := range msg.Contents {
+			if c.Type == af.ContentTypeFunctionCall {
+				foundToolCall = true
+				assert.Equal(t, "get_weather", c.Name)
+				assert.Equal(t, "call-1", c.CallID)
+				assert.Equal(t, map[string]any{"location": "Seattle"}, c.Arguments)
+			}
+		}
+		assert.True(t, foundToolCall, "expected a function_call content")
+	})
+}
+
 func TestClientGetStreamingResponse(t *testing.T) {
 	t.Run("streams updates and returns final response", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

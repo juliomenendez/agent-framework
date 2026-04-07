@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,9 @@ func (c *Client) GetResponse(ctx context.Context, messages []af.Message, opts ..
 	}
 	if chatOpts.MaxTokens != nil {
 		req.MaxTokens = *chatOpts.MaxTokens
+	}
+	if len(chatOpts.Tools) > 0 {
+		req.Tools = toOpenAITools(chatOpts.Tools)
 	}
 
 	resp, err := c.inner.CreateChatCompletion(ctx, req)
@@ -153,10 +157,46 @@ func (c *Client) GetStreamingResponse(ctx context.Context, messages []af.Message
 func toOpenAIMessages(messages []af.Message) []gogpt.ChatCompletionMessage {
 	out := make([]gogpt.ChatCompletionMessage, 0, len(messages))
 	for _, m := range messages {
-		out = append(out, gogpt.ChatCompletionMessage{
+		if m.Role == af.RoleTool {
+			for _, c := range m.Contents {
+				if c.Type == af.ContentTypeFunctionResult {
+					out = append(out, gogpt.ChatCompletionMessage{
+						Role:       string(af.RoleTool),
+						Content:    c.Result,
+						ToolCallID: c.CallID,
+					})
+				}
+			}
+			continue
+		}
+
+		var toolCalls []gogpt.ToolCall
+		var textContent string
+		for _, c := range m.Contents {
+			switch c.Type {
+			case af.ContentTypeText:
+				textContent += c.Text
+			case af.ContentTypeFunctionCall:
+				argsBytes, _ := json.Marshal(c.Arguments)
+				toolCalls = append(toolCalls, gogpt.ToolCall{
+					ID:   c.CallID,
+					Type: gogpt.ToolTypeFunction,
+					Function: gogpt.FunctionCall{
+						Name:      c.Name,
+						Arguments: string(argsBytes),
+					},
+				})
+			}
+		}
+
+		msg := gogpt.ChatCompletionMessage{
 			Role:    string(m.Role),
-			Content: m.Text(),
-		})
+			Content: textContent,
+		}
+		if len(toolCalls) > 0 {
+			msg.ToolCalls = toolCalls
+		}
+		out = append(out, msg)
 	}
 	return out
 }
@@ -164,10 +204,36 @@ func toOpenAIMessages(messages []af.Message) []gogpt.ChatCompletionMessage {
 func fromOpenAIResponse(resp gogpt.ChatCompletionResponse) *af.ChatResponse {
 	messages := make([]af.Message, 0, len(resp.Choices))
 	for _, choice := range resp.Choices {
-		messages = append(messages, af.NewTextMessage(
-			af.Role(choice.Message.Role),
-			choice.Message.Content,
-		))
+		var contents []af.Content
+
+		if choice.Message.Content != "" {
+			contents = append(contents, af.Content{
+				Type: af.ContentTypeText,
+				Text: choice.Message.Content,
+			})
+		}
+
+		for _, tc := range choice.Message.ToolCalls {
+			var args map[string]any
+			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+			contents = append(contents, af.Content{
+				Type:      af.ContentTypeFunctionCall,
+				Name:      tc.Function.Name,
+				CallID:    tc.ID,
+				Arguments: args,
+			})
+		}
+
+		if len(contents) == 0 {
+			continue
+		}
+
+		msg := af.Message{
+			Role:     af.Role(choice.Message.Role),
+			Contents: contents,
+			ID:       resp.ID,
+		}
+		messages = append(messages, msg)
 	}
 
 	return &af.ChatResponse{
@@ -179,4 +245,20 @@ func fromOpenAIResponse(resp gogpt.ChatCompletionResponse) *af.ChatResponse {
 			TotalTokens:  resp.Usage.TotalTokens,
 		},
 	}
+}
+
+func toOpenAITools(tools []af.FunctionTool) []gogpt.Tool {
+	out := make([]gogpt.Tool, 0, len(tools))
+	for _, t := range tools {
+		paramsBytes, _ := json.Marshal(t.InputSchema)
+		out = append(out, gogpt.Tool{
+			Type: gogpt.ToolTypeFunction,
+			Function: &gogpt.FunctionDefinition{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  json.RawMessage(paramsBytes),
+			},
+		})
+	}
+	return out
 }
