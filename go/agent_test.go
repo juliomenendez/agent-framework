@@ -268,6 +268,25 @@ func (d *dynamicChatClient) GetResponse(ctx context.Context, messages []af.Messa
 	return d.fn(ctx, messages, opts...)
 }
 
+type testContextProvider struct {
+	beforeFn func(ctx context.Context, agent af.Agent, session *af.AgentSession, sc *af.SessionContext) error
+	afterFn  func(ctx context.Context, agent af.Agent, session *af.AgentSession, sc *af.SessionContext) error
+}
+
+func (p *testContextProvider) BeforeRun(ctx context.Context, agent af.Agent, session *af.AgentSession, sc *af.SessionContext) error {
+	if p.beforeFn != nil {
+		return p.beforeFn(ctx, agent, session, sc)
+	}
+	return nil
+}
+
+func (p *testContextProvider) AfterRun(ctx context.Context, agent af.Agent, session *af.AgentSession, sc *af.SessionContext) error {
+	if p.afterFn != nil {
+		return p.afterFn(ctx, agent, session, sc)
+	}
+	return nil
+}
+
 func TestToolLoop(t *testing.T) {
 	t.Run("agent invokes tool and sends result back to LLM", func(t *testing.T) {
 		callCount := 0
@@ -412,5 +431,126 @@ func TestToolLoop(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "handled error", resp.Messages[0].Text())
 		assert.Equal(t, 2, callCount)
+	})
+}
+
+func TestMultiTurn(t *testing.T) {
+	t.Run("multi-turn conversation with history provider", func(t *testing.T) {
+		callCount := 0
+		dynamicMock := &dynamicChatClient{
+			fn: func(ctx context.Context, messages []af.Message, opts ...af.ChatOption) (*af.ChatResponse, error) {
+				callCount++
+				if callCount == 1 {
+					return &af.ChatResponse{
+						Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "Nice to meet you, Julio!")},
+					}, nil
+				}
+				var foundPriorUser, foundPriorAssistant bool
+				for _, m := range messages {
+					if m.Role == af.RoleUser && m.Text() == "My name is Julio." {
+						foundPriorUser = true
+					}
+					if m.Role == af.RoleAssistant && m.Text() == "Nice to meet you, Julio!" {
+						foundPriorAssistant = true
+					}
+				}
+				if foundPriorUser && foundPriorAssistant {
+					return &af.ChatResponse{
+						Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "Your name is Julio.")},
+					}, nil
+				}
+				return &af.ChatResponse{
+					Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "I don't know your name.")},
+				}, nil
+			},
+		}
+
+		agent := af.NewAgent(dynamicMock, af.WithHistoryProvider(af.NewInMemoryHistoryProvider()))
+		session := af.NewSession()
+
+		resp, err := agent.Run(context.Background(),
+			[]af.Message{af.NewUserMessage("My name is Julio.")},
+			af.WithSession(session),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "Nice to meet you, Julio!", resp.Messages[0].Text())
+
+		resp, err = agent.Run(context.Background(),
+			[]af.Message{af.NewUserMessage("What's my name?")},
+			af.WithSession(session),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "Your name is Julio.", resp.Messages[0].Text())
+	})
+
+	t.Run("no session — agent works statelessly", func(t *testing.T) {
+		mock := &mockChatClient{
+			response: &af.ChatResponse{
+				Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "ok")},
+			},
+		}
+		agent := af.NewAgent(mock, af.WithHistoryProvider(af.NewInMemoryHistoryProvider()))
+		resp, err := agent.Run(context.Background(), []af.Message{af.NewUserMessage("hi")})
+		require.NoError(t, err)
+		assert.Equal(t, "ok", resp.Messages[0].Text())
+	})
+
+	t.Run("context provider injects instructions", func(t *testing.T) {
+		mock := &mockChatClient{
+			response: &af.ChatResponse{
+				Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "ok")},
+			},
+		}
+
+		provider := &testContextProvider{
+			beforeFn: func(ctx context.Context, agent af.Agent, session *af.AgentSession, sc *af.SessionContext) error {
+				sc.Instructions = append(sc.Instructions, "Extra instruction from provider")
+				return nil
+			},
+		}
+
+		agent := af.NewAgent(mock, af.WithContextProviders(provider))
+		session := af.NewSession()
+
+		_, err := agent.Run(context.Background(),
+			[]af.Message{af.NewUserMessage("hi")},
+			af.WithSession(session),
+		)
+		require.NoError(t, err)
+
+		var foundInstruction bool
+		for _, m := range mock.captured.messages {
+			if m.Role == af.RoleSystem && m.Text() == "Extra instruction from provider" {
+				foundInstruction = true
+			}
+		}
+		assert.True(t, foundInstruction, "expected provider instruction in messages")
+	})
+
+	t.Run("context provider AfterRun receives response", func(t *testing.T) {
+		mock := &mockChatClient{
+			response: &af.ChatResponse{
+				Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "hello")},
+			},
+		}
+
+		var capturedResponse *af.AgentResponse
+		provider := &testContextProvider{
+			afterFn: func(ctx context.Context, agent af.Agent, session *af.AgentSession, sc *af.SessionContext) error {
+				capturedResponse = sc.Response
+				return nil
+			},
+		}
+
+		agent := af.NewAgent(mock, af.WithContextProviders(provider))
+		session := af.NewSession()
+
+		_, err := agent.Run(context.Background(),
+			[]af.Message{af.NewUserMessage("hi")},
+			af.WithSession(session),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, capturedResponse)
+		assert.Equal(t, "hello", capturedResponse.Messages[0].Text())
 	})
 }
