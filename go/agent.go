@@ -35,6 +35,8 @@ type BaseAgent struct {
 	functionMiddleware []FunctionMiddleware
 	tools              map[string]*FunctionTool
 	maxToolRounds      int
+	historyProvider    HistoryProvider
+	contextProviders   []ContextProvider
 }
 
 // AgentOption configures a BaseAgent.
@@ -72,7 +74,7 @@ func (a *BaseAgent) Run(ctx context.Context, messages []Message, opts ...RunOpti
 	}
 
 	terminal := func(ctx context.Context, ac *AgentContext) error {
-		resp, err := a.runCore(ctx, ac)
+		resp, err := a.runWithProviders(ctx, ac)
 		if err != nil {
 			return err
 		}
@@ -86,6 +88,70 @@ func (a *BaseAgent) Run(ctx context.Context, messages []Message, opts ...RunOpti
 	}
 
 	return ac.Response, nil
+}
+
+func (a *BaseAgent) runWithProviders(ctx context.Context, ac *AgentContext) (*AgentResponse, error) {
+	session := ac.Options.Session
+
+	if session == nil {
+		return a.runCore(ctx, ac)
+	}
+
+	sc := NewSessionContext(ac.Messages)
+
+	if a.historyProvider != nil {
+		if err := a.historyProvider.BeforeRun(ctx, a, session, sc); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, cp := range a.contextProviders {
+		if err := cp.BeforeRun(ctx, a, session, sc); err != nil {
+			return nil, err
+		}
+	}
+
+	// Build messages from session context.
+	var contextMsgs []Message
+	for _, cms := range sc.ContextMessages {
+		contextMsgs = append(contextMsgs, cms...)
+	}
+	allInput := make([]Message, 0, len(contextMsgs)+len(sc.InputMessages))
+	allInput = append(allInput, contextMsgs...)
+	allInput = append(allInput, sc.InputMessages...)
+
+	origMessages := ac.Messages
+	ac.Messages = allInput
+
+	if len(sc.Instructions) > 0 {
+		if ac.Metadata == nil {
+			ac.Metadata = make(map[string]any)
+		}
+		ac.Metadata["_provider_instructions"] = sc.Instructions
+	}
+
+	resp, err := a.runCore(ctx, ac)
+
+	ac.Messages = origMessages
+
+	if err != nil {
+		return nil, err
+	}
+
+	sc.Response = resp
+
+	for _, cp := range a.contextProviders {
+		if err := cp.AfterRun(ctx, a, session, sc); err != nil {
+			return nil, err
+		}
+	}
+	if a.historyProvider != nil {
+		if err := a.historyProvider.AfterRun(ctx, a, session, sc); err != nil {
+			return nil, err
+		}
+	}
+
+	return resp, nil
 }
 
 func (a *BaseAgent) RunStreaming(ctx context.Context, messages []Message, opts ...RunOption) (*Stream[AgentResponseUpdate, AgentResponse], error) {
@@ -173,6 +239,11 @@ func (a *BaseAgent) runCore(ctx context.Context, ac *AgentContext) (*AgentRespon
 	var fullMessages []Message
 	for _, instr := range a.instructions {
 		fullMessages = append(fullMessages, NewSystemMessage(instr))
+	}
+	if provInstr, ok := ac.Metadata["_provider_instructions"].([]string); ok {
+		for _, instr := range provInstr {
+			fullMessages = append(fullMessages, NewSystemMessage(instr))
+		}
 	}
 	fullMessages = append(fullMessages, ac.Messages...)
 
@@ -396,5 +467,19 @@ func WithTools(tools ...*FunctionTool) AgentOption {
 func WithMaxToolRounds(n int) AgentOption {
 	return func(a *BaseAgent) {
 		a.maxToolRounds = n
+	}
+}
+
+// WithHistoryProvider sets the HistoryProvider for the agent.
+func WithHistoryProvider(hp HistoryProvider) AgentOption {
+	return func(a *BaseAgent) {
+		a.historyProvider = hp
+	}
+}
+
+// WithContextProviders appends ContextProviders to the agent's provider list.
+func WithContextProviders(providers ...ContextProvider) AgentOption {
+	return func(a *BaseAgent) {
+		a.contextProviders = append(a.contextProviders, providers...)
 	}
 }

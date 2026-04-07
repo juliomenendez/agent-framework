@@ -52,6 +52,7 @@ func WithToolDefs(tools ...FunctionTool) ChatOption {
 // RunOptions holds configuration for an Agent.Run call.
 type RunOptions struct {
 	ChatOptions ChatOptions
+	Session     *AgentSession
 }
 
 // RunOption is a functional option for RunOptions.
@@ -70,5 +71,12 @@ func NewRunOptions(opts ...RunOption) RunOptions {
 func WithChatOption(co ChatOption) RunOption {
 	return func(o *RunOptions) {
 		co(&o.ChatOptions)
+	}
+}
+
+// WithSession attaches a session to the run, enabling multi-turn conversation features.
+func WithSession(s *AgentSession) RunOption {
+	return func(o *RunOptions) {
+		o.Session = s
 	}
 }
