@@ -554,3 +554,41 @@ func TestMultiTurn(t *testing.T) {
 		assert.Equal(t, "hello", capturedResponse.Messages[0].Text())
 	})
 }
+
+func TestCompaction(t *testing.T) {
+	t.Run("compaction reduces messages before sending to LLM", func(t *testing.T) {
+		mock := &mockChatClient{
+			response: &af.ChatResponse{
+				Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "ok")},
+			},
+		}
+		agent := af.NewAgent(mock,
+			af.WithInstructions("Be helpful."),
+			af.WithCompactionStrategy(af.NewTruncationStrategy(2)),
+		)
+		msgs := []af.Message{
+			af.NewUserMessage("msg1"), af.NewUserMessage("msg2"),
+			af.NewUserMessage("msg3"), af.NewUserMessage("msg4"),
+		}
+		_, err := agent.Run(context.Background(), msgs)
+		require.NoError(t, err)
+		captured := mock.captured.messages
+		assert.Len(t, captured, 3) // 1 system + 2 non-system
+		assert.Equal(t, af.RoleSystem, captured[0].Role)
+		assert.Equal(t, "msg3", captured[1].Text())
+		assert.Equal(t, "msg4", captured[2].Text())
+	})
+
+	t.Run("no compaction strategy — all messages sent", func(t *testing.T) {
+		mock := &mockChatClient{
+			response: &af.ChatResponse{
+				Messages: []af.Message{af.NewTextMessage(af.RoleAssistant, "ok")},
+			},
+		}
+		agent := af.NewAgent(mock)
+		msgs := []af.Message{af.NewUserMessage("a"), af.NewUserMessage("b"), af.NewUserMessage("c")}
+		_, err := agent.Run(context.Background(), msgs)
+		require.NoError(t, err)
+		assert.Len(t, mock.captured.messages, 3)
+	})
+}
