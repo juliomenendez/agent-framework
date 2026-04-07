@@ -2,6 +2,7 @@ package agentframework
 
 import (
 	"context"
+	"fmt"
 	"maps"
 
 	"github.com/google/uuid"
@@ -32,6 +33,8 @@ type BaseAgent struct {
 	agentMiddleware    []AgentMiddleware
 	chatMiddleware     []ChatMiddleware
 	functionMiddleware []FunctionMiddleware
+	tools              map[string]*FunctionTool
+	maxToolRounds      int
 }
 
 // AgentOption configures a BaseAgent.
@@ -194,45 +197,131 @@ func (a *BaseAgent) runCore(ctx context.Context, ac *AgentContext) (*AgentRespon
 		}
 	})
 
-	resolvedOpts := NewChatOptions(chatOpts...)
-
-	cc := &ChatContext{
-		Client:   a.client,
-		Messages: fullMessages,
-		Options:  &resolvedOpts,
-		Metadata: make(map[string]any),
+	if len(a.tools) > 0 {
+		toolDefs := make([]FunctionTool, 0, len(a.tools))
+		for _, t := range a.tools {
+			toolDefs = append(toolDefs, *t)
+		}
+		chatOpts = append(chatOpts, WithToolDefs(toolDefs...))
 	}
 
-	chatTerminal := func(ctx context.Context, cc *ChatContext) error {
-		var opts []ChatOption
-		if cc.Options.Temperature != nil {
-			t := *cc.Options.Temperature
-			opts = append(opts, WithTemperature(t))
+	maxRounds := a.maxToolRounds
+	if maxRounds <= 0 {
+		maxRounds = 10
+	}
+
+	for range maxRounds {
+		resolvedOpts := NewChatOptions(chatOpts...)
+
+		cc := &ChatContext{
+			Client:   a.client,
+			Messages: fullMessages,
+			Options:  &resolvedOpts,
+			Metadata: make(map[string]any),
 		}
-		if cc.Options.MaxTokens != nil {
-			n := *cc.Options.MaxTokens
-			opts = append(opts, WithMaxTokens(n))
+
+		chatTerminal := func(ctx context.Context, cc *ChatContext) error {
+			var opts []ChatOption
+			if cc.Options.Temperature != nil {
+				t := *cc.Options.Temperature
+				opts = append(opts, WithTemperature(t))
+			}
+			if cc.Options.MaxTokens != nil {
+				n := *cc.Options.MaxTokens
+				opts = append(opts, WithMaxTokens(n))
+			}
+			if cc.Options.Model != "" {
+				opts = append(opts, WithModel(cc.Options.Model))
+			}
+			if len(cc.Options.Tools) > 0 {
+				opts = append(opts, WithToolDefs(cc.Options.Tools...))
+			}
+			resp, err := cc.Client.GetResponse(ctx, cc.Messages, opts...)
+			if err != nil {
+				return err
+			}
+			cc.Response = resp
+			return nil
 		}
-		if cc.Options.Model != "" {
-			opts = append(opts, WithModel(cc.Options.Model))
+
+		chatHandler := buildChatChain(a.chatMiddleware, chatTerminal)
+		if err := chatHandler(ctx, cc); err != nil {
+			return nil, err
 		}
-		resp, err := cc.Client.GetResponse(ctx, cc.Messages, opts...)
-		if err != nil {
-			return err
+
+		toolCalls := extractToolCalls(cc.Response)
+		if len(toolCalls) == 0 {
+			return &AgentResponse{
+				ChatResponse: *cc.Response,
+				AgentID:      a.id,
+			}, nil
 		}
-		cc.Response = resp
+
+		fullMessages = append(fullMessages, cc.Response.Messages...)
+
+		for _, tc := range toolCalls {
+			result, err := a.invokeTool(ctx, tc)
+			var resultContent Content
+			if err != nil {
+				resultContent = Content{
+					Type:   ContentTypeFunctionResult,
+					CallID: tc.CallID,
+					Result: "Error: " + err.Error(),
+				}
+			} else {
+				resultContent = Content{
+					Type:   ContentTypeFunctionResult,
+					CallID: tc.CallID,
+					Result: result,
+				}
+			}
+			fullMessages = append(fullMessages, Message{
+				Role:     RoleTool,
+				Contents: []Content{resultContent},
+			})
+		}
+	}
+
+	return nil, ErrMaxToolRounds
+}
+
+func extractToolCalls(resp *ChatResponse) []Content {
+	var calls []Content
+	for _, msg := range resp.Messages {
+		for _, c := range msg.Contents {
+			if c.Type == ContentTypeFunctionCall {
+				calls = append(calls, c)
+			}
+		}
+	}
+	return calls
+}
+
+func (a *BaseAgent) invokeTool(ctx context.Context, tc Content) (string, error) {
+	tool, ok := a.tools[tc.Name]
+	if !ok {
+		return "", fmt.Errorf("agentframework: unknown tool %q", tc.Name)
+	}
+
+	fc := &FunctionContext{
+		ToolName:  tc.Name,
+		Arguments: tc.Arguments,
+		Metadata:  make(map[string]any),
+	}
+
+	terminal := func(ctx context.Context, fc *FunctionContext) error {
+		result, err := tool.Invoke(ctx, fc.Arguments)
+		fc.Result = result
+		fc.Err = err
 		return nil
 	}
 
-	chatHandler := buildChatChain(a.chatMiddleware, chatTerminal)
-	if err := chatHandler(ctx, cc); err != nil {
-		return nil, err
+	handler := buildFunctionChain(a.functionMiddleware, terminal)
+	if err := handler(ctx, fc); err != nil {
+		return "", err
 	}
 
-	return &AgentResponse{
-		ChatResponse: *cc.Response,
-		AgentID:      a.id,
-	}, nil
+	return fc.Result, fc.Err
 }
 
 // WithID sets the agent ID.
@@ -288,5 +377,24 @@ func WithChatMiddleware(mw ...ChatMiddleware) AgentOption {
 func WithFunctionMiddleware(mw ...FunctionMiddleware) AgentOption {
 	return func(a *BaseAgent) {
 		a.functionMiddleware = append(a.functionMiddleware, mw...)
+	}
+}
+
+// WithTools registers one or more FunctionTools on the agent.
+func WithTools(tools ...*FunctionTool) AgentOption {
+	return func(a *BaseAgent) {
+		if a.tools == nil {
+			a.tools = make(map[string]*FunctionTool)
+		}
+		for _, t := range tools {
+			a.tools[t.Name] = t
+		}
+	}
+}
+
+// WithMaxToolRounds sets the maximum number of tool invocation rounds.
+func WithMaxToolRounds(n int) AgentOption {
+	return func(a *BaseAgent) {
+		a.maxToolRounds = n
 	}
 }
